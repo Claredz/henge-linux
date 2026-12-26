@@ -127,8 +127,26 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
-          brew install xcodegen meson ninja pkg-config scons
-          brew list --versions xcodegen meson ninja pkg-config scons
+          mkdir -p /tmp/xcodegen-dl
+          curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip -o /tmp/xcodegen-dl/xcodegen.zip
+          unzip -q /tmp/xcodegen-dl/xcodegen.zip -d /tmp/xcodegen-dl
+          sudo cp /tmp/xcodegen-dl/xcodegen/bin/xcodegen /usr/local/bin/xcodegen
+          sudo rm -rf /usr/local/share/xcodegen
+          sudo cp -R /tmp/xcodegen-dl/xcodegen/share/xcodegen /usr/local/share/xcodegen
+          rm -rf /tmp/xcodegen-dl
+          python3 -m venv "$HOME/.build-tools-venv"
+          "$HOME/.build-tools-venv/bin/pip" install --quiet --upgrade pip meson ninja scons
+          for tool in meson ninja scons; do
+            sudo ln -sfn "$HOME/.build-tools-venv/bin/$tool" "/usr/local/bin/$tool"
+          done
+          if ! command -v pkg-config >/dev/null 2>&1; then
+            brew install pkg-config
+          fi
+          xcodegen --version
+          meson --version
+          ninja --version
+          scons --version
+          pkg-config --version
       - name: Sync & patch upstream WindowsiOS engine
         run: bash scripts/sync_upstream.sh
       - name: Restore cached iOS static dependencies (libffi, glib, libslirp, zstd)
