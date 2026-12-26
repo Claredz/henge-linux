@@ -107,7 +107,7 @@ jobs:
   ios-build:
     name: iOS Unsigned IPA Build (macOS)
     needs: [guest-agent-arm64]
-    runs-on: macos-26-intel
+    runs-on: macos-15-intel
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -123,6 +123,9 @@ jobs:
           fi
           xcodebuild -version | tee .xcode-version
       - name: Install XcodeGen & iOS static dependency build tools
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
           brew install xcodegen meson ninja pkg-config scons
           brew list --versions xcodegen meson ninja pkg-config scons
@@ -155,11 +158,17 @@ jobs:
         with:
           path: .upstream/WindowsiOS/ios/kosmickrisp-deps
           key: ios-arm64-kosmickrisp-ios26-${{ runner.os }}-${{ hashFiles('.xcode-version', 'scripts/build_ios_kosmickrisp.sh', 'scripts/patch_kosmickrisp.py') }}
-      - name: Install KosmicKrisp host build tools & build KosmicKrisp.framework (on cache miss)
+      - name: Stage prebuilt KosmicKrisp.framework from official v0.4.2 IPA (on cache miss)
         if: steps.kk-cache.outputs.cache-hit != 'true'
         run: |
-          brew install llvm libclc spirv-llvm-translator spirv-tools cmake
-          IOS_KK_MIN_VERSION=26.0 bash scripts/build_ios_kosmickrisp.sh
+          mkdir -p .upstream/WindowsiOS/ios/kosmickrisp-deps/frameworks /tmp/kk-extract
+          curl -fSL https://github.com/venim1103/henge-linux/releases/download/v0.4.2/HengeLinux-unsigned.ipa -o /tmp/kk-extract/v042.ipa
+          unzip -q /tmp/kk-extract/v042.ipa "Payload/HengeLinux.app/Frameworks/KosmicKrisp.framework/*" -d /tmp/kk-extract
+          rm -rf .upstream/WindowsiOS/ios/kosmickrisp-deps/frameworks/KosmicKrisp.framework
+          cp -R /tmp/kk-extract/Payload/HengeLinux.app/Frameworks/KosmicKrisp.framework .upstream/WindowsiOS/ios/kosmickrisp-deps/frameworks/
+          test -s .upstream/WindowsiOS/ios/kosmickrisp-deps/frameworks/KosmicKrisp.framework/KosmicKrisp
+          rm -rf /tmp/kk-extract
+          ls -lh .upstream/WindowsiOS/ios/kosmickrisp-deps/frameworks/KosmicKrisp.framework/KosmicKrisp
       - name: Save cached iOS KosmicKrisp.framework immediately
         if: steps.kk-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@3edfce9056124e459a23f683a21433670d47daca # @actions/cache 6.2.0
