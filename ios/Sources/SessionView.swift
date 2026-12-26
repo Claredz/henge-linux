@@ -1403,6 +1403,14 @@ final class MetalDisplaySurfaceView: UIView, @MainActor UIEditMenuInteractionDel
     private var pendingKeystrokes: [(usage: UInt8, shift: Bool)] = []
     private var activeSoftwareKeyUsage: UInt8?
     private var isDrainingKeystrokes = false
+    private struct ActiveTouchSlot {
+        let slot: Int
+        let tid: Int32
+    }
+    private var activeMultiTouches: [ObjectIdentifier: ActiveTouchSlot] = [:]
+    private var nextMultiTouchTrackingId: Int32 = 1
+    private var lastMultiTouchMoveTimestamp: CFTimeInterval = 0
+    private var indirectScrollResidualY: Double = 0.0
 
     override class var layerClass: AnyClass {
         CAMetalLayer.self
@@ -1509,6 +1517,7 @@ final class MetalDisplaySurfaceView: UIView, @MainActor UIEditMenuInteractionDel
         let twoFingerTap = UITapGestureRecognizer(target: self, action: #selector(handleCanvasRightClick(_:)))
         twoFingerTap.numberOfTapsRequired = 1
         twoFingerTap.numberOfTouchesRequired = 2
+        twoFingerTap.delegate = self
         singleTap.require(toFail: twoFingerTap)
 
         addGestureRecognizer(twoFingerTap)
@@ -1534,6 +1543,7 @@ final class MetalDisplaySurfaceView: UIView, @MainActor UIEditMenuInteractionDel
         let menuLongPress = UILongPressGestureRecognizer(target: self, action: #selector(handleCanvasLongPress(_:)))
         menuLongPress.minimumPressDuration = 0.45
         menuLongPress.numberOfTouchesRequired = 2
+        menuLongPress.delegate = self
         addGestureRecognizer(menuLongPress)
 
         // Indirect pointer (USB/Bluetooth mouse & iPad trackpad) fallback when GCMouse is not active.
@@ -1561,6 +1571,7 @@ final class MetalDisplaySurfaceView: UIView, @MainActor UIEditMenuInteractionDel
         } else {
             pendingGuestResizeWorkItem?.cancel()
             pendingGuestResizeWorkItem = nil
+            resetActiveMultiTouches()
         }
     }
 
@@ -1623,34 +1634,48 @@ final class MetalDisplaySurfaceView: UIView, @MainActor UIEditMenuInteractionDel
             let scale = win.screen.scale > 0 ? win.screen.scale : self.traitCollection.displayScale
             let effectiveScale = scale > 0 ? scale : 2.0
             let kmsScale = min(effectiveScale, 2.0)
-            // Compute the guest virtual monitor geometry from the stable window safe area.
-            // In iPhone portrait orientation, use 1024x768 (4:3, matching 2D UEFI GOP)
-            // so opening Trackpad + Keyboard fills the full viewport height & width cleanly.
-            // In landscape (rotated iPhone, iPad, external monitor), match the landscape aspect ratio.
+            // Use the live Metal canvas bounds when laid out so iPad Retina displays
+            // (e.g. iPad Pro 11" M5 2420x1668 @ 2x) drive crisp 1:1 physical pixels
+            // with zero letterboxing; fall back to stable window safe area otherwise.
             let safeBounds = win.bounds.inset(by: win.safeAreaInsets)
-            let topBarOverhead: CGFloat = 44
-            let targetW = max(safeBounds.width, 1)
-            let targetH = max(safeBounds.height - topBarOverhead, 1)
+            let isLandscapeWindow = safeBounds.width >= safeBounds.height
+            let topBarOverhead: CGFloat = isLandscapeWindow ? 34 : 44
+            let targetW: CGFloat
+            let targetH: CGFloat
+            if self.bounds.width >= 320 && self.bounds.height >= 240 {
+                targetW = self.bounds.width
+                targetH = self.bounds.height
+            } else {
+                targetW = max(safeBounds.width, 1)
+                targetH = max(safeBounds.height - topBarOverhead, 1)
+            }
             let clampedW: Int
             let clampedH: Int
             if targetH > targetW {
                 clampedW = 1024
                 clampedH = 768
             } else {
-                var pxW = Int(targetW * kmsScale) & ~1
-                var pxH = Int(targetH * kmsScale) & ~1
-                if pxW > 1920 {
-                    let ratio = 1920.0 / Double(pxW)
-                    pxW = 1920
-                    pxH = Int(Double(pxH) * ratio) & ~1
+                let maxLandscapeW = 2880
+                let maxLandscapeH = 1920
+                var pxW = Int((targetW * kmsScale).rounded()) & ~1
+                var pxH = Int((targetH * kmsScale).rounded()) & ~1
+                if pxW > maxLandscapeW {
+                    let ratio = Double(maxLandscapeW) / Double(pxW)
+                    pxW = maxLandscapeW
+                    pxH = Int((Double(pxH) * ratio).rounded()) & ~1
+                }
+                if pxH > maxLandscapeH {
+                    let ratio = Double(maxLandscapeH) / Double(pxH)
+                    pxH = maxLandscapeH
+                    pxW = Int((Double(pxW) * ratio).rounded()) & ~1
                 }
                 guard pxW >= 320 && pxH >= 240 else { return }
-                clampedW = min(pxW, 1920)
-                clampedH = min(pxH, 1200)
+                clampedW = min(pxW, maxLandscapeW)
+                clampedH = min(pxH, maxLandscapeH)
             }
             if self.lastSentGuestWidth > 0 &&
-               abs(self.lastSentGuestWidth - clampedW) < 32 &&
-               abs(self.lastSentGuestHeight - clampedH) < 32 {
+               abs(self.lastSentGuestWidth - clampedW) < 16 &&
+               abs(self.lastSentGuestHeight - clampedH) < 16 {
                 return
             }
             self.lastSentGuestWidth = clampedW
@@ -1810,7 +1835,132 @@ final class MetalDisplaySurfaceView: UIView, @MainActor UIEditMenuInteractionDel
         if touch.type == .indirectPointer && HardwareInputManager.shared.isCapturingDisplayMouse {
             return false
         }
+        // When Linux guest has native /dev/uinput MT Protocol B active, forward direct
+        // finger & Apple Pencil touches straight through touchesBegan/Moved/Ended without
+        // letting legacy single-pointer gesture recognizers swallow or double-fire them.
+        if (touch.type == .direct || touch.type == .pencil) && HengeVMBridge.shared.isGuestMultiTouchReady {
+            return false
+        }
         return true
+    }
+
+    // MARK: - Native Linux Multi-Touch (MT Protocol B via henge-guest-agent)
+
+    private func allocMultiTouchSlot() -> Int? {
+        var used = [Bool](repeating: false, count: 10)
+        for entry in activeMultiTouches.values where entry.slot >= 0 && entry.slot < 10 {
+            used[entry.slot] = true
+        }
+        return used.firstIndex(of: false)
+    }
+
+    private func allocMultiTouchTrackingId() -> Int32 {
+        let tid = nextMultiTouchTrackingId
+        nextMultiTouchTrackingId = (tid >= 65535) ? 1 : (tid + 1)
+        return tid
+    }
+
+    private func touchAbsCoords(_ touch: UITouch) -> (Int, Int) {
+        let (nx, ny) = normalizedPoint(touch.location(in: self))
+        let ax = max(0, min(32767, Int((nx * 32767.0).rounded())))
+        let ay = max(0, min(32767, Int((ny * 32767.0).rounded())))
+        return (ax, ay)
+    }
+
+    private func resetActiveMultiTouches() {
+        guard !activeMultiTouches.isEmpty else { return }
+        activeMultiTouches.removeAll()
+        if HengeVMBridge.shared.isGuestMultiTouchReady {
+            HengeVMBridge.shared.sendMultiTouchFrame("R")
+        }
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard HengeVMBridge.shared.isGuestMultiTouchReady else {
+            super.touchesBegan(touches, with: event)
+            return
+        }
+        var parts: [String] = []
+        var sawDirect = false
+        for touch in touches where touch.type == .direct || touch.type == .pencil {
+            sawDirect = true
+            let key = ObjectIdentifier(touch)
+            let entry: ActiveTouchSlot
+            if let existing = activeMultiTouches[key] {
+                entry = existing
+            } else if let slot = allocMultiTouchSlot() {
+                entry = ActiveTouchSlot(slot: slot, tid: allocMultiTouchTrackingId())
+                activeMultiTouches[key] = entry
+            } else {
+                continue
+            }
+            let (ax, ay) = touchAbsCoords(touch)
+            parts.append("\(entry.slot):\(entry.tid):\(ax):\(ay)")
+        }
+        if sawDirect {
+            if suppressSoftwareKeyboard && !isFirstResponder {
+                _ = becomeFirstResponder()
+            }
+            if !parts.isEmpty {
+                lastMultiTouchMoveTimestamp = CACurrentMediaTime()
+                HengeVMBridge.shared.sendMultiTouchFrame(parts.joined(separator: " "))
+            }
+        } else {
+            super.touchesBegan(touches, with: event)
+        }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard HengeVMBridge.shared.isGuestMultiTouchReady else {
+            super.touchesMoved(touches, with: event)
+            return
+        }
+        let directTouches = touches.filter { $0.type == .direct || $0.type == .pencil }
+        guard !directTouches.isEmpty else {
+            super.touchesMoved(touches, with: event)
+            return
+        }
+        let now = CACurrentMediaTime()
+        if (now - lastMultiTouchMoveTimestamp) < 0.008 {
+            return
+        }
+        var parts: [String] = []
+        for touch in directTouches {
+            guard let entry = activeMultiTouches[ObjectIdentifier(touch)] else { continue }
+            let (ax, ay) = touchAbsCoords(touch)
+            parts.append("\(entry.slot):\(entry.tid):\(ax):\(ay)")
+        }
+        if !parts.isEmpty {
+            lastMultiTouchMoveTimestamp = now
+            HengeVMBridge.shared.sendMultiTouchFrame(parts.joined(separator: " "))
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard HengeVMBridge.shared.isGuestMultiTouchReady || !activeMultiTouches.isEmpty else {
+            super.touchesEnded(touches, with: event)
+            return
+        }
+        var parts: [String] = []
+        var sawDirect = false
+        for touch in touches where touch.type == .direct || touch.type == .pencil {
+            sawDirect = true
+            if let entry = activeMultiTouches.removeValue(forKey: ObjectIdentifier(touch)) {
+                parts.append("\(entry.slot):-1:0:0")
+            }
+        }
+        if sawDirect {
+            if !parts.isEmpty && HengeVMBridge.shared.isGuestMultiTouchReady {
+                HengeVMBridge.shared.sendMultiTouchFrame(parts.joined(separator: " "))
+            }
+        } else {
+            super.touchesEnded(touches, with: event)
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        resetActiveMultiTouches()
+        super.touchesCancelled(touches, with: event)
     }
 
     private func normalizedPoint(_ pt: CGPoint) -> (Double, Double) {
@@ -1868,12 +2018,23 @@ final class MetalDisplaySurfaceView: UIView, @MainActor UIEditMenuInteractionDel
 
     @objc private func handleIndirectScroll(_ gr: UIPanGestureRecognizer) {
         guard !HardwareInputManager.shared.isCapturingDisplayMouse else { return }
+        if gr.state == .began {
+            indirectScrollResidualY = 0.0
+        }
         let (nx, ny) = normalizedPoint(gr.location(in: self))
-        let vy = gr.translation(in: self).y
-        let wheelStep = Int8(max(-5, min(5, Int(vy / 20.0))))
-        if wheelStep != 0 {
-            HengeVMBridge.shared.sendPointerNormX(nx, normY: ny, buttons: 0, wheel: wheelStep)
-            gr.setTranslation(.zero, in: self)
+        let vy = Double(gr.translation(in: self).y)
+        gr.setTranslation(.zero, in: self)
+        indirectScrollResidualY += vy / 16.0
+        let whole = Int(indirectScrollResidualY.rounded(.towardZero))
+        if whole != 0 {
+            indirectScrollResidualY -= Double(whole)
+            let wheelStep = Int8(max(-5, min(5, whole)))
+            if wheelStep != 0 {
+                HengeVMBridge.shared.sendPointerNormX(nx, normY: ny, buttons: 0, wheel: wheelStep)
+            }
+        }
+        if gr.state == .ended || gr.state == .cancelled || gr.state == .failed {
+            indirectScrollResidualY = 0.0
         }
     }
 

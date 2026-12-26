@@ -441,7 +441,17 @@ static void henge_on_vm_exit(int reason) {
     }
     _lastDisplayWidth = width;
     _lastDisplayHeight = height;
-#if HENGE_HAS_UPSTREAM_ENGINE && defined(HENGE_WINVM_HAS_V4_RESIZE)
+#if HENGE_HAS_UPSTREAM_ENGINE && defined(HENGE_WINVM_HAS_V6_DUAL_SCANOUT)
+    if (_running && _vmCreated) {
+        uint64_t gen = _vmGen.load(std::memory_order_acquire);
+        uint32_t targetHz = _targetRefreshHz;
+        dispatch_async(_gpuResizeQueue, ^{
+            if (self->_vmGen.load(std::memory_order_acquire) == gen) {
+                hv_winvm_set_virtio_gpu_scanout(0U, width, height, 1, targetHz);
+            }
+        });
+    }
+#elif HENGE_HAS_UPSTREAM_ENGINE && defined(HENGE_WINVM_HAS_V4_RESIZE)
     if (_running && _vmCreated) {
         uint64_t gen = _vmGen.load(std::memory_order_acquire);
         dispatch_async(_gpuResizeQueue, ^{
@@ -1497,6 +1507,35 @@ static void henge_forward_hid_to_pl011_osc_tty1(HvPl011 *uart, uint8_t usage, ui
     (void)yNorm;
     (void)buttons;
     (void)wheel;
+#endif
+}
+
+- (BOOL)isGuestMultiTouchReady {
+    return hengelinux_is_guest_mt_bridge_ready() ? YES : NO;
+}
+
+- (void)sendMultiTouchFrame:(NSString *)payload {
+#if HENGE_HAS_UPSTREAM_ENGINE
+    if (!_running || payload.length == 0) {
+        return;
+    }
+    HvWinVirt *board = hv_winvm_board();
+    if (board == nullptr || board->uart == nullptr || !hengelinux_is_guest_mt_bridge_ready()) {
+        return;
+    }
+    const char *utf8 = payload.UTF8String;
+    if (utf8 == nullptr || utf8[0] == '\0') {
+        return;
+    }
+    char osc[512];
+    int n = std::snprintf(osc, sizeof(osc), "\x1b]9999;M %s\x07", utf8);
+    if (n > 0 && n < static_cast<int>(sizeof(osc))) {
+        for (int i = 0; i < n; ++i) {
+            hv_pl011_receive(board->uart, static_cast<uint8_t>(osc[i]));
+        }
+    }
+#else
+    (void)payload;
 #endif
 }
 

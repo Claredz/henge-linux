@@ -5,7 +5,7 @@ permissions:
 
 on:
   push:
-    branches: [main, 'mcp-ci-*']
+    branches: [main, 'mcp-ci-*', 'm5-*']
   pull_request:
     branches: [main]
   workflow_dispatch:

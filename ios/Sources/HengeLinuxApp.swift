@@ -64,6 +64,12 @@ struct MachineProfile: Identifiable, Hashable {
 
 @main
 struct HengeLinuxApp: App {
+    @MainActor
+    private static var defaultRefreshRateHz: Int {
+        let maxFps = ExternalDisplayManager.mainApplicationScreen()?.maximumFramesPerSecond ?? 60
+        return maxFps >= 120 ? 120 : 60
+    }
+
     private enum FileImportMode {
         case pairingPlist
         case guestFiles
@@ -479,7 +485,7 @@ struct HengeLinuxApp: App {
                 HengeVMBridge.shared.setDualScanoutEnabled(vm.dualScanoutEnabled ?? false)
                 HengeVMBridge.shared.setConfiguredVulkanIcdPref(Int32(vm.vulkanIcdPref ?? 0))
                 HengeVMBridge.shared.setConfiguredVramCapMiB(UInt32(max(0, vm.vramCapMiB ?? 0)))
-                HengeVMBridge.shared.setTargetRefreshHz(UInt32(max(30, vm.refreshRateHz ?? 60)))
+                HengeVMBridge.shared.setTargetRefreshHz(UInt32(max(30, vm.refreshRateHz ?? Self.defaultRefreshRateHz)))
                 if ramInputText.isEmpty {
                     ramInputText = "\(effectiveRamMiB)"
                 }
@@ -495,7 +501,7 @@ struct HengeLinuxApp: App {
                 HengeVMBridge.shared.setDualScanoutEnabled(vm.dualScanoutEnabled ?? false)
                 HengeVMBridge.shared.setConfiguredVulkanIcdPref(Int32(vm.vulkanIcdPref ?? 0))
                 HengeVMBridge.shared.setConfiguredVramCapMiB(UInt32(max(0, vm.vramCapMiB ?? 0)))
-                HengeVMBridge.shared.setTargetRefreshHz(UInt32(max(30, vm.refreshRateHz ?? 60)))
+                HengeVMBridge.shared.setTargetRefreshHz(UInt32(max(30, vm.refreshRateHz ?? Self.defaultRefreshRateHz)))
                 ramInputText = "\(effectiveRamMiB)"
             }
             .onChange(of: customGuestRamMiB) { _, newRam in
@@ -662,7 +668,7 @@ struct HengeLinuxApp: App {
             HengeVMBridge.shared.setDualScanoutEnabled(activeVM.dualScanoutEnabled ?? false)
             HengeVMBridge.shared.setConfiguredVulkanIcdPref(Int32(activeVM.vulkanIcdPref ?? 0))
             HengeVMBridge.shared.setConfiguredVramCapMiB(UInt32(max(0, activeVM.vramCapMiB ?? 0)))
-            HengeVMBridge.shared.setTargetRefreshHz(UInt32(max(30, activeVM.refreshRateHz ?? 60)))
+            HengeVMBridge.shared.setTargetRefreshHz(UInt32(max(30, activeVM.refreshRateHz ?? Self.defaultRefreshRateHz)))
             if gpuMode == 1 && henge_virtio_gpu_has_virglrenderer() {
                 UserDefaults.standard.set(true, forKey: "hengeGpuInitInProgress")
                 UserDefaults.standard.set(activeVM.id, forKey: "hengeGpuInitMachineID")
@@ -1248,7 +1254,7 @@ struct HengeLinuxApp: App {
                         }
                     ),
                     refreshRateHz: Binding(
-                        get: { vmStore.selectedMachine.refreshRateHz ?? 60 },
+                        get: { vmStore.selectedMachine.refreshRateHz ?? Self.defaultRefreshRateHz },
                         set: { newVal in
                             var copy = vmStore.selectedMachine
                             copy.refreshRateHz = newVal

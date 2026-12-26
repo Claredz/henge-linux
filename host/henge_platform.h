@@ -117,6 +117,7 @@ void hengelinux_serial_clear(void);
  */
 bool hengelinux_is_guest_hid_bridge_ready(void);
 bool hengelinux_is_guest_hid_bridge_v2(void);
+bool hengelinux_is_guest_mt_bridge_ready(void);
 void hengelinux_reset_guest_hid_bridge_ready(void);
 
 /*

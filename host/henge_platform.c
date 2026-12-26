@@ -502,8 +502,10 @@ static int g_console_orig_stderr_fd = -1;
 static bool g_console_capture_started = false;
 static atomic_bool g_guest_hid_bridge_ready = false;
 static atomic_bool g_guest_hid_bridge_v2 = false;
+static atomic_bool g_guest_mt_bridge_ready = false;
 static size_t g_hid_ready_match_pos = 0U;
 static size_t g_hid_v2_match_pos = 0U;
+static size_t g_hid_mt_match_pos = 0U;
 static size_t g_hid_reset_psci_pos = 0U;
 static size_t g_hid_reset_reboot_pos = 0U;
 static size_t g_hid_reset_uefi_pos = 0U;
@@ -524,32 +526,38 @@ static bool advance_token_match(char ch, const char *token, size_t token_len, si
 static void scan_guest_hid_ready_locked(const char *data, size_t len) {
     static const char kToken[] = "HENGE_HID_READY";
     static const char kTokenV2[] = "HENGE_HID_READY_V2";
+    static const char kTokenMt[] = "HENGE_MT_READY";
     static const char kResetPsci[] = "PSCI SYSTEM_RESET";
     static const char kResetReboot[] = "reboot: Restarting system";
     static const char kResetUefi[] = "UEFI firmware";
     const size_t kTokenLen = sizeof(kToken) - 1U;
     const size_t kTokenV2Len = sizeof(kTokenV2) - 1U;
+    const size_t kTokenMtLen = sizeof(kTokenMt) - 1U;
     const size_t kResetPsciLen = sizeof(kResetPsci) - 1U;
     const size_t kResetRebootLen = sizeof(kResetReboot) - 1U;
     const size_t kResetUefiLen = sizeof(kResetUefi) - 1U;
     bool ready = atomic_load_explicit(&g_guest_hid_bridge_ready, memory_order_relaxed);
     bool v2 = atomic_load_explicit(&g_guest_hid_bridge_v2, memory_order_relaxed);
+    bool mt = atomic_load_explicit(&g_guest_mt_bridge_ready, memory_order_relaxed);
     for (size_t i = 0U; i < len; ++i) {
         char ch = data[i];
-        if (ready) {
+        if (ready || mt) {
             bool reset_hit = advance_token_match(ch, kResetPsci, kResetPsciLen, &g_hid_reset_psci_pos) ||
                              advance_token_match(ch, kResetReboot, kResetRebootLen, &g_hid_reset_reboot_pos) ||
                              advance_token_match(ch, kResetUefi, kResetUefiLen, &g_hid_reset_uefi_pos);
             if (reset_hit) {
                 atomic_store_explicit(&g_guest_hid_bridge_ready, false, memory_order_release);
                 atomic_store_explicit(&g_guest_hid_bridge_v2, false, memory_order_release);
+                atomic_store_explicit(&g_guest_mt_bridge_ready, false, memory_order_release);
                 g_hid_ready_match_pos = 0U;
                 g_hid_v2_match_pos = 0U;
+                g_hid_mt_match_pos = 0U;
                 g_hid_reset_psci_pos = 0U;
                 g_hid_reset_reboot_pos = 0U;
                 g_hid_reset_uefi_pos = 0U;
                 ready = false;
                 v2 = false;
+                mt = false;
                 continue;
             }
         }
@@ -571,6 +579,15 @@ static void scan_guest_hid_ready_locked(const char *data, size_t len) {
                 g_hid_reset_uefi_pos = 0U;
                 ready = true;
                 v2 = true;
+            }
+        }
+        if (!mt) {
+            if (advance_token_match(ch, kTokenMt, kTokenMtLen, &g_hid_mt_match_pos)) {
+                atomic_store_explicit(&g_guest_mt_bridge_ready, true, memory_order_release);
+                g_hid_reset_psci_pos = 0U;
+                g_hid_reset_reboot_pos = 0U;
+                g_hid_reset_uefi_pos = 0U;
+                mt = true;
             }
         }
     }
@@ -888,15 +905,21 @@ bool hengelinux_is_guest_hid_bridge_v2(void) {
     return atomic_load_explicit(&g_guest_hid_bridge_v2, memory_order_acquire);
 }
 
+bool hengelinux_is_guest_mt_bridge_ready(void) {
+    return atomic_load_explicit(&g_guest_mt_bridge_ready, memory_order_acquire);
+}
+
 void hengelinux_reset_guest_hid_bridge_ready(void) {
     pthread_mutex_lock(&g_console_mutex);
     g_hid_ready_match_pos = 0U;
     g_hid_v2_match_pos = 0U;
+    g_hid_mt_match_pos = 0U;
     g_hid_reset_psci_pos = 0U;
     g_hid_reset_reboot_pos = 0U;
     g_hid_reset_uefi_pos = 0U;
     atomic_store_explicit(&g_guest_hid_bridge_ready, false, memory_order_release);
     atomic_store_explicit(&g_guest_hid_bridge_v2, false, memory_order_release);
+    atomic_store_explicit(&g_guest_mt_bridge_ready, false, memory_order_release);
     pthread_mutex_unlock(&g_console_mutex);
 }
 

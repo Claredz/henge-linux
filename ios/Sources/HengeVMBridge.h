@@ -22,6 +22,7 @@ NS_SWIFT_UI_ACTOR
 @property (nonatomic, readonly) BOOL isStopping;
 @property (nonatomic, readonly) BOOL isVirgl3DActive;
 @property (nonatomic, readonly) BOOL isVenusVulkanActive;
+@property (nonatomic, readonly) BOOL isGuestMultiTouchReady;
 @property (nonatomic, readonly, copy) NSString *activeVulkanIcdName;
 @property (nonatomic, readonly) BOOL isHostKosmicKrispCapable;
 @property (nonatomic, readonly) BOOL isKosmicKrispStaged;
@@ -133,6 +134,10 @@ NS_SWIFT_UI_ACTOR
                    normY:(double)yNorm
                  buttons:(uint8_t)buttons
                    wheel:(int8_t)wheel;
+
+/// Forward an atomic Linux MT Protocol B multi-touch frame (`slot:tid:x:y ...` or `R`)
+/// to `henge-guest-agent` / `henge-dual-console` when `isGuestMultiTouchReady` is YES.
+- (void)sendMultiTouchFrame:(NSString *)payload NS_SWIFT_NAME(sendMultiTouchFrame(_:));
 
 /// Poll `http://10.0.2.4/.henge/open-url` and `/.henge/oauth-done` bridge events.
 - (nullable NSString *)takePendingOpenURL;

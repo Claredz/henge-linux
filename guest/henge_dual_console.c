@@ -176,6 +176,60 @@ static int create_uinput_tablet(void) {
     return fd;
 }
 
+#define HENGE_MT_MAX_SLOTS 10
+
+static int setup_uinput_abs(int fd, uint16_t code, int32_t min_val, int32_t max_val) {
+    struct uinput_abs_setup abs_setup;
+    memset(&abs_setup, 0, sizeof(abs_setup));
+    abs_setup.code = code;
+    abs_setup.absinfo.minimum = min_val;
+    abs_setup.absinfo.maximum = max_val;
+    return ioctl(fd, UI_ABS_SETUP, &abs_setup);
+}
+
+static int create_uinput_multitouch(void) {
+    int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        return -1;
+    }
+    if (ioctl(fd, UI_SET_EVBIT, EV_KEY) < 0 ||
+        ioctl(fd, UI_SET_EVBIT, EV_ABS) < 0) {
+        close(fd);
+        return -1;
+    }
+    (void)ioctl(fd, UI_SET_KEYBIT, BTN_TOUCH);
+    (void)ioctl(fd, UI_SET_ABSBIT, ABS_X);
+    (void)ioctl(fd, UI_SET_ABSBIT, ABS_Y);
+    (void)ioctl(fd, UI_SET_ABSBIT, ABS_MT_SLOT);
+    (void)ioctl(fd, UI_SET_ABSBIT, ABS_MT_TRACKING_ID);
+    (void)ioctl(fd, UI_SET_ABSBIT, ABS_MT_POSITION_X);
+    (void)ioctl(fd, UI_SET_ABSBIT, ABS_MT_POSITION_Y);
+    (void)ioctl(fd, UI_SET_PROPBIT, INPUT_PROP_DIRECT);
+
+    if (setup_uinput_abs(fd, ABS_X, 0, 32767) < 0 ||
+        setup_uinput_abs(fd, ABS_Y, 0, 32767) < 0 ||
+        setup_uinput_abs(fd, ABS_MT_SLOT, 0, HENGE_MT_MAX_SLOTS - 1) < 0 ||
+        setup_uinput_abs(fd, ABS_MT_TRACKING_ID, 0, 65535) < 0 ||
+        setup_uinput_abs(fd, ABS_MT_POSITION_X, 0, 32767) < 0 ||
+        setup_uinput_abs(fd, ABS_MT_POSITION_Y, 0, 32767) < 0) {
+        close(fd);
+        return -1;
+    }
+
+    struct uinput_setup usetup;
+    memset(&usetup, 0, sizeof(usetup));
+    usetup.id.bustype = BUS_VIRTUAL;
+    usetup.id.vendor = 0x1234;
+    usetup.id.product = 0x567A;
+    usetup.id.version = 1;
+    snprintf(usetup.name, sizeof(usetup.name), "HengeLinux MultiTouch Screen");
+    if (ioctl(fd, UI_DEV_SETUP, &usetup) < 0 || ioctl(fd, UI_DEV_CREATE) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
 static bool tty1_is_active(void) {
     int fd = open("/sys/class/tty/tty0/active", O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
@@ -197,11 +251,46 @@ static bool tty1_is_active(void) {
 typedef struct {
     int kbd_fd;
     int ptr_fd;
+    int mt_fd;
     unsigned int prev_buttons;
     time_t last_open_attempt;
     bool held_keys[256];
     bool any_key_held;
+    int32_t mt_slot_tid[HENGE_MT_MAX_SLOTS];
+    int mt_slot_x[HENGE_MT_MAX_SLOTS];
+    int mt_slot_y[HENGE_MT_MAX_SLOTS];
+    int mt_active_count;
 } UinputState;
+
+static void init_uinput_state(UinputState *u) {
+    memset(u, 0, sizeof(*u));
+    u->kbd_fd = -1;
+    u->ptr_fd = -1;
+    u->mt_fd = -1;
+    for (int i = 0; i < HENGE_MT_MAX_SLOTS; ++i) {
+        u->mt_slot_tid[i] = -1;
+    }
+}
+
+static void release_all_mt_slots(UinputState *u) {
+    if (u->mt_fd < 0 || u->mt_active_count <= 0) {
+        return;
+    }
+    bool changed = false;
+    for (int s = 0; s < HENGE_MT_MAX_SLOTS; ++s) {
+        if (u->mt_slot_tid[s] >= 0) {
+            emit_ev(u->mt_fd, EV_ABS, ABS_MT_SLOT, s);
+            emit_ev(u->mt_fd, EV_ABS, ABS_MT_TRACKING_ID, -1);
+            u->mt_slot_tid[s] = -1;
+            changed = true;
+        }
+    }
+    u->mt_active_count = 0;
+    if (changed) {
+        emit_ev(u->mt_fd, EV_KEY, BTN_TOUCH, 0);
+        emit_ev(u->mt_fd, EV_SYN, SYN_REPORT, 0);
+    }
+}
 
 static void release_all_held_keys(UinputState *u) {
     if (!u->any_key_held || u->kbd_fd < 0) {
@@ -222,7 +311,7 @@ static void release_all_held_keys(UinputState *u) {
 }
 
 static void ensure_uinput_open(UinputState *u) {
-    if (u->kbd_fd >= 0 && u->ptr_fd >= 0) {
+    if (u->kbd_fd >= 0 && u->ptr_fd >= 0 && u->mt_fd >= 0) {
         return;
     }
     time_t now = time(NULL);
@@ -236,6 +325,102 @@ static void ensure_uinput_open(UinputState *u) {
     if (u->ptr_fd < 0) {
         u->ptr_fd = create_uinput_tablet();
     }
+    if (u->mt_fd < 0) {
+        u->mt_fd = create_uinput_multitouch();
+    }
+}
+
+static void handle_mt_frame(UinputState *u, const char *args) {
+    ensure_uinput_open(u);
+    if (u->mt_fd < 0) {
+        return;
+    }
+    while (*args == ' ') {
+        args++;
+    }
+    if (*args == 'R' || *args == 'r') {
+        release_all_mt_slots(u);
+        return;
+    }
+
+    int prev_active = u->mt_active_count;
+    bool emitted = false;
+    const char *p = args;
+
+    while (*p != '\0') {
+        while (*p == ' ') {
+            p++;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        int slot = -1;
+        int tid = -1;
+        int x = 0;
+        int y = 0;
+        int consumed = 0;
+        if (sscanf(p, "%d:%d:%d:%d%n", &slot, &tid, &x, &y, &consumed) == 4 && consumed > 0) {
+            if (slot >= 0 && slot < HENGE_MT_MAX_SLOTS) {
+                emit_ev(u->mt_fd, EV_ABS, ABS_MT_SLOT, slot);
+                if (tid < 0) {
+                    if (u->mt_slot_tid[slot] >= 0) {
+                        emit_ev(u->mt_fd, EV_ABS, ABS_MT_TRACKING_ID, -1);
+                        u->mt_slot_tid[slot] = -1;
+                        if (u->mt_active_count > 0) {
+                            u->mt_active_count--;
+                        }
+                        emitted = true;
+                    }
+                } else {
+                    if (tid > 65535) {
+                        tid = 65535;
+                    }
+                    if (x < 0) x = 0;
+                    if (x > 32767) x = 32767;
+                    if (y < 0) y = 0;
+                    if (y > 32767) y = 32767;
+                    if (u->mt_slot_tid[slot] != tid) {
+                        if (u->mt_slot_tid[slot] < 0) {
+                            u->mt_active_count++;
+                        }
+                        emit_ev(u->mt_fd, EV_ABS, ABS_MT_TRACKING_ID, tid);
+                        u->mt_slot_tid[slot] = tid;
+                    }
+                    emit_ev(u->mt_fd, EV_ABS, ABS_MT_POSITION_X, x);
+                    emit_ev(u->mt_fd, EV_ABS, ABS_MT_POSITION_Y, y);
+                    u->mt_slot_x[slot] = x;
+                    u->mt_slot_y[slot] = y;
+                    emitted = true;
+                }
+            }
+            p += consumed;
+        } else {
+            while (*p != '\0' && *p != ' ') {
+                p++;
+            }
+        }
+    }
+
+    if (!emitted) {
+        return;
+    }
+
+    if (prev_active == 0 && u->mt_active_count > 0) {
+        emit_ev(u->mt_fd, EV_KEY, BTN_TOUCH, 1);
+    } else if (prev_active > 0 && u->mt_active_count == 0) {
+        emit_ev(u->mt_fd, EV_KEY, BTN_TOUCH, 0);
+    }
+
+    if (u->mt_active_count > 0) {
+        for (int s = 0; s < HENGE_MT_MAX_SLOTS; ++s) {
+            if (u->mt_slot_tid[s] >= 0) {
+                emit_ev(u->mt_fd, EV_ABS, ABS_X, u->mt_slot_x[s]);
+                emit_ev(u->mt_fd, EV_ABS, ABS_Y, u->mt_slot_y[s]);
+                break;
+            }
+        }
+    }
+    emit_ev(u->mt_fd, EV_SYN, SYN_REPORT, 0);
 }
 
 static int hex_nibble(char c) {
@@ -266,6 +451,10 @@ static void handle_hid_frame(UinputState *u, int master_fd, const char *body, bo
         if (dlen > 0U) {
             write_all(master_fd, decoded, dlen);
         }
+        return;
+    }
+    if (body[0] == 'M' && body[1] == ' ') {
+        handle_mt_frame(u, body + 2);
         return;
     }
     if (on_tty1) {
@@ -419,20 +608,18 @@ int main(void) {
     }
 
     UinputState uinput;
-    memset(&uinput, 0, sizeof(uinput));
-    uinput.kbd_fd = -1;
-    uinput.ptr_fd = -1;
+    init_uinput_state(&uinput);
     ensure_uinput_open(&uinput);
 
-    /* Announce V2 OSC 9999 bridge (T = tty1-only text; raw serial always reaches bash). */
-    static const char kReadyBanner[] = "\x1b]9998;HENGE_HID_READY_V2\x07";
+    /* Announce V2 OSC 9999 bridge + native C MultiTouch Protocol B bridge. */
+    static const char kReadyBanner[] = "\x1b]9998;HENGE_HID_READY_V2\x07\x1b]9998;HENGE_MT_READY\x07";
     write_all(STDOUT_FILENO, kReadyBanner, sizeof(kReadyBanner) - 1U);
 
     OscState st = ST_NORMAL;
     static const char kPrefix[] = "9999;";
     const size_t kPrefixLen = sizeof(kPrefix) - 1U;
     size_t prefix_len = 0U;
-    char osc_body[128];
+    char osc_body[512];
     size_t osc_len = 0U;
 
     uint8_t in_buf[1024];
@@ -564,6 +751,11 @@ int main(void) {
     if (uinput.ptr_fd >= 0) {
         (void)ioctl(uinput.ptr_fd, UI_DEV_DESTROY);
         close(uinput.ptr_fd);
+    }
+    if (uinput.mt_fd >= 0) {
+        release_all_mt_slots(&uinput);
+        (void)ioctl(uinput.mt_fd, UI_DEV_DESTROY);
+        close(uinput.mt_fd);
     }
     close(master_fd);
     if (tty1_fd >= 0) {

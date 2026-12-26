@@ -1236,6 +1236,15 @@ if [ "$INIT_SYS" = "systemd" ]; then
 [Service]
 Environment=TERM=xterm-256color
 EOF
+    if [ "$INSTALLED_AGENT" -eq 1 ] && [ ! -f /etc/systemd/system/serial-getty@ttyAMA0.service.d/dual-console.conf ]; then
+        cat <<EOF > /etc/systemd/system/serial-getty@ttyAMA0.service.d/20-henge-multitouch.conf
+[Service]
+ExecStart=
+ExecStart=-${BIN_DIR}/henge-dual-console
+EOF
+        modprobe uinput 2>/dev/null || true
+        printf '[henge-install] Enabled native C MultiTouch bridge (henge-dual-console) on ttyAMA0 (active on next boot).\n'
+    fi
     systemctl daemon-reload >/dev/null 2>&1 || true
 fi
 
