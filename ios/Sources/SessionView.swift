@@ -164,31 +164,46 @@ struct SessionView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipped()
                     .overlay(alignment: .topTrailing) {
-                        HStack(spacing: 6) {
-                            if showPerformanceHUD && activeTab == .display && !isScreenSaverActive {
-                                LivePerformanceHUDPill {
-                                    activateScreenSaver()
-                                }
+                        if showPerformanceHUD && activeTab == .display && !isScreenSaverActive {
+                            LivePerformanceHUDPill {
+                                activateScreenSaver()
                             }
-                            if immersiveActive {
-                                Button {
-                                    withAnimation(.easeInOut(duration: 0.18)) {
-                                        isImmersiveFullscreen = false
-                                    }
-                                } label: {
-                                    Image(systemName: "chevron.down")
-                                        .font(.system(size: 10, weight: .bold))
-                                        .foregroundStyle(.white.opacity(0.8))
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 4)
-                                        .background(.ultraThinMaterial.opacity(0.45), in: Capsule())
-                                }
-                                .opacity(0.32)
-                                .accessibilityLabel("Exit Fullscreen")
-                            }
+                            .padding(.top, 6)
+                            .padding(.trailing, 8)
                         }
-                        .padding(.top, 6)
-                        .padding(.trailing, 8)
+                    }
+                    .overlay(alignment: .top) {
+                        if immersiveActive {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    isImmersiveFullscreen = false
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 10, weight: .semibold))
+                                    Text("退出全屏")
+                                        .font(.system(size: 11, weight: .medium))
+                                }
+                                .foregroundStyle(Color.white.opacity(0.92))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 4)
+                                .background(
+                                    ZStack {
+                                        Capsule().fill(.ultraThinMaterial)
+                                        Capsule().fill(Color(white: 0.12).opacity(0.62))
+                                    }
+                                )
+                                .overlay(
+                                    Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8)
+                                )
+                                .shadow(color: .black.opacity(0.28), radius: 6, y: 2)
+                            }
+                            .buttonStyle(.plain)
+                            .opacity(0.76)
+                            .padding(.top, 5)
+                            .accessibilityLabel("Exit Fullscreen")
+                        }
                     }
                 }
                 .padding(.bottom, effectiveKeyboardHeight)
@@ -321,6 +336,8 @@ struct SessionView: View {
             hardwareInput.onHardwareMouseButtonsChanged = nil
             hardwareInput.onHardwareMouseWheel = nil
             hardwareInput.onHardwareKeyTyped = nil
+            hardwareInput.onToggleImmersiveFullscreen = nil
+            hardwareInput.onCancelScrollInertia = nil
             if isScreenSaverActive {
                 deactivateScreenSaver()
             }
@@ -379,6 +396,11 @@ struct SessionView: View {
         }
         hardwareInput.onHardwareKeyTyped = {
             releaseActiveModifiers()
+        }
+        hardwareInput.onToggleImmersiveFullscreen = {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                isImmersiveFullscreen.toggle()
+            }
         }
     }
 
@@ -1463,6 +1485,23 @@ final class MetalDisplaySurfaceView: UIView, @MainActor UIEditMenuInteractionDel
     private var lastMultiTouchMoveTimestamp: CFTimeInterval = 0
     private var indirectScrollResidualX: Double = 0.0
     private var indirectScrollResidualY: Double = 0.0
+    private var scrollInertiaLink: CADisplayLink?
+    private var scrollInertiaVelX: Double = 0.0
+    private var scrollInertiaVelY: Double = 0.0
+    private var scrollInertiaLastTs: CFTimeInterval = 0.0
+
+    @MainActor
+    private final class WeakDisplayLinkProxy: NSObject {
+        weak var owner: MetalDisplaySurfaceView?
+        init(_ owner: MetalDisplaySurfaceView) { self.owner = owner }
+        @objc func tick(_ link: CADisplayLink) {
+            guard let owner else {
+                link.invalidate()
+                return
+            }
+            owner.stepScrollInertia(link)
+        }
+    }
 
     override class var layerClass: AnyClass {
         CAMetalLayer.self
@@ -1618,10 +1657,14 @@ final class MetalDisplaySurfaceView: UIView, @MainActor UIEditMenuInteractionDel
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if window != nil {
+            HardwareInputManager.shared.onCancelScrollInertia = { [weak self] in
+                self?.stopScrollInertia()
+            }
             DispatchQueue.main.async { [weak self] in
                 self?.syncResponderState()
             }
         } else {
+            stopScrollInertia()
             pendingGuestResizeWorkItem?.cancel()
             pendingGuestResizeWorkItem = nil
             resetActiveMultiTouches()
@@ -1942,6 +1985,7 @@ final class MetalDisplaySurfaceView: UIView, @MainActor UIEditMenuInteractionDel
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        stopScrollInertia()
         let handledIndirect = syncIndirectPointerTouches(touches)
         guard HengeVMBridge.shared.isGuestMultiTouchReady else {
             if !handledIndirect {
@@ -2096,13 +2140,100 @@ final class MetalDisplaySurfaceView: UIView, @MainActor UIEditMenuInteractionDel
         HengeVMBridge.shared.sendPointerNormX(nx, normY: ny, buttons: buttons, wheel: 0)
     }
 
+    private func stopScrollInertia() {
+        scrollInertiaLink?.invalidate()
+        scrollInertiaLink = nil
+        scrollInertiaVelX = 0.0
+        scrollInertiaVelY = 0.0
+        scrollInertiaLastTs = 0.0
+    }
+
+    private func startScrollInertia(vx: Double, vy: Double) {
+        stopScrollInertia()
+        let speed = hypot(vx, vy)
+        guard speed >= 130.0 else { return }
+        let cap = 3600.0
+        let scale = speed > cap ? (cap / speed) : 1.0
+        scrollInertiaVelX = vx * scale
+        scrollInertiaVelY = vy * scale
+        scrollInertiaLastTs = 0.0
+        let link = CADisplayLink(target: WeakDisplayLinkProxy(self), selector: #selector(WeakDisplayLinkProxy.tick(_:)))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        link.add(to: .main, forMode: .common)
+        scrollInertiaLink = link
+    }
+
+    private func emitIndirectScrollDelta(vx: Double, vy: Double, location: CGPoint?) {
+        if HengeVMBridge.shared.isGuestMultiTouchReady {
+            // UIKit translation already applies iPadOS Natural Scrolling:
+            //   two fingers up -> vy < 0 -> Linux REL_WHEEL_HI_RES < 0 (scroll down / content moves up)
+            //   two fingers left -> vx < 0 -> Linux REL_HWHEEL_HI_RES > 0 (scroll right / content moves left)
+            indirectScrollResidualX = max(-240.0, min(240.0, indirectScrollResidualX + (-vx * 2.0)))
+            indirectScrollResidualY = max(-240.0, min(240.0, indirectScrollResidualY + (vy * 2.0)))
+            let hiX = Int32(indirectScrollResidualX.rounded(.towardZero))
+            let hiY = Int32(indirectScrollResidualY.rounded(.towardZero))
+            if hiX != 0 { indirectScrollResidualX -= Double(hiX) }
+            if hiY != 0 { indirectScrollResidualY -= Double(hiY) }
+            if hiX != 0 || hiY != 0 {
+                HengeVMBridge.shared.sendHiResScroll(x: hiX, y: hiY)
+            }
+        } else if let loc = location {
+            let (nx, ny) = normalizedPoint(loc)
+            indirectScrollResidualY = max(-5.0, min(5.0, indirectScrollResidualY + (vy / 16.0)))
+            let whole = Int(indirectScrollResidualY.rounded(.towardZero))
+            if whole != 0 {
+                indirectScrollResidualY -= Double(whole)
+                let wheelStep = Int8(max(-5, min(5, whole)))
+                if wheelStep != 0 {
+                    HengeVMBridge.shared.sendPointerNormX(nx, normY: ny, buttons: 0, wheel: wheelStep)
+                }
+            }
+        }
+    }
+
+    private func stepScrollInertia(_ link: CADisplayLink) {
+        guard window != nil, HengeVMBridge.shared.isGuestMultiTouchReady else {
+            stopScrollInertia()
+            return
+        }
+        let now = link.timestamp
+        let rawDt = scrollInertiaLastTs > 0.0 ? (now - scrollInertiaLastTs) : (link.targetTimestamp - link.timestamp)
+        let dt = max(0.004, min(0.033, rawDt))
+        scrollInertiaLastTs = now
+        // Apple UIScrollView.DecelerationRate.normal = 0.998 per millisecond.
+        let decay = pow(0.998, dt * 1000.0)
+        let dx = scrollInertiaVelX * dt
+        let dy = scrollInertiaVelY * dt
+        emitIndirectScrollDelta(vx: dx, vy: dy, location: nil)
+        scrollInertiaVelX *= decay
+        scrollInertiaVelY *= decay
+        if hypot(scrollInertiaVelX, scrollInertiaVelY) < 18.0 {
+            stopScrollInertia()
+        }
+    }
+
     @objc private func handleIndirectScroll(_ gr: UIPanGestureRecognizer) {
-        if gr.state == .ended || gr.state == .cancelled || gr.state == .failed {
+        if gr.state == .cancelled || gr.state == .failed {
+            stopScrollInertia()
             indirectScrollResidualX = 0.0
             indirectScrollResidualY = 0.0
             return
         }
+        if gr.state == .ended {
+            var velX = Double(gr.velocity(in: self).x)
+            var velY = Double(gr.velocity(in: self).y)
+            if abs(velY) > abs(velX) * 2.5 {
+                velX = 0.0
+            } else if abs(velX) > abs(velY) * 2.5 {
+                velY = 0.0
+            }
+            indirectScrollResidualX = 0.0
+            indirectScrollResidualY = 0.0
+            startScrollInertia(vx: velX, vy: velY)
+            return
+        }
         if gr.state == .began {
+            stopScrollInertia()
             indirectScrollResidualX = 0.0
             indirectScrollResidualY = 0.0
         }
@@ -2125,32 +2256,7 @@ final class MetalDisplaySurfaceView: UIView, @MainActor UIEditMenuInteractionDel
             indirectScrollResidualY = 0.0
         }
 
-        if HengeVMBridge.shared.isGuestMultiTouchReady {
-            // UIKit translation already applies iPadOS Natural Scrolling:
-            //   two fingers up -> vy < 0 -> Linux REL_WHEEL_HI_RES < 0 (scroll down / content moves up)
-            //   two fingers left -> vx < 0 -> Linux REL_HWHEEL_HI_RES > 0 (scroll right / content moves left)
-            // Clamp residuals before truncation so fractional remainder stays in (-1, 1) with zero runaway.
-            indirectScrollResidualX = max(-240.0, min(240.0, indirectScrollResidualX + (-vx * 2.0)))
-            indirectScrollResidualY = max(-240.0, min(240.0, indirectScrollResidualY + (vy * 2.0)))
-            let hiX = Int32(indirectScrollResidualX.rounded(.towardZero))
-            let hiY = Int32(indirectScrollResidualY.rounded(.towardZero))
-            if hiX != 0 { indirectScrollResidualX -= Double(hiX) }
-            if hiY != 0 { indirectScrollResidualY -= Double(hiY) }
-            if hiX != 0 || hiY != 0 {
-                HengeVMBridge.shared.sendHiResScroll(x: hiX, y: hiY)
-            }
-        } else {
-            let (nx, ny) = normalizedPoint(gr.location(in: self))
-            indirectScrollResidualY = max(-5.0, min(5.0, indirectScrollResidualY + (vy / 16.0)))
-            let whole = Int(indirectScrollResidualY.rounded(.towardZero))
-            if whole != 0 {
-                indirectScrollResidualY -= Double(whole)
-                let wheelStep = Int8(max(-5, min(5, whole)))
-                if wheelStep != 0 {
-                    HengeVMBridge.shared.sendPointerNormX(nx, normY: ny, buttons: 0, wheel: wheelStep)
-                }
-            }
-        }
+        emitIndirectScrollDelta(vx: vx, vy: vy, location: gr.location(in: self))
     }
 
     @objc private func handleCanvasPan(_ gr: UIPanGestureRecognizer) {

@@ -27,6 +27,8 @@ final class HardwareInputManager: ObservableObject {
     var onHardwareMouseButtonsChanged: ((UInt8) -> Void)?
     var onHardwareMouseWheel: ((Int8) -> Void)?
     var onHardwareKeyTyped: (() -> Void)?
+    var onToggleImmersiveFullscreen: (() -> Void)?
+    var onCancelScrollInertia: (() -> Void)?
 
     private var pressedKeyUsages: Set<UInt8> = []
     private var hardwareButtonMask: UInt8 = 0
@@ -196,6 +198,19 @@ final class HardwareInputManager: ObservableObject {
         let usage = UInt8(rawUsage)
         onActivity?()
         if pressed {
+            // Host shortcut: Ctrl + Option + F toggles immersive fullscreen without leaking 'F' to guest.
+            let ctrlHeld = pressedKeyUsages.contains(0xE0) || pressedKeyUsages.contains(0xE4)
+            let altHeld = pressedKeyUsages.contains(0xE2) || pressedKeyUsages.contains(0xE6)
+            let shiftHeld = pressedKeyUsages.contains(0xE1) || pressedKeyUsages.contains(0xE5)
+            let guiHeld = pressedKeyUsages.contains(0xE3) || pressedKeyUsages.contains(0xE7)
+            if usage == 0x09 && ctrlHeld && altHeld && !shiftHeld && !guiHeld {
+                releaseHeldKeys()
+                onToggleImmersiveFullscreen?()
+                return
+            }
+            if usage < 0xE0 {
+                onCancelScrollInertia?()
+            }
             pressedKeyUsages.insert(usage)
             HengeVMBridge.shared.sendHidKeyUsage(usage, pressed: true)
             if usage < 0xE0 {
@@ -232,6 +247,9 @@ final class HardwareInputManager: ObservableObject {
     private func handleMouseButton(mask: UInt8, pressed: Bool) {
         guard isDisplaySessionActive else { return }
         onActivity?()
+        if pressed {
+            onCancelScrollInertia?()
+        }
         let nextMask: UInt8 = pressed ? (hardwareButtonMask | mask) : (hardwareButtonMask & ~mask)
         guard nextMask != hardwareButtonMask else { return }
         hardwareButtonMask = nextMask
