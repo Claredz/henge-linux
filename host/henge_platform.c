@@ -485,6 +485,7 @@ void hengelinux_reset_suspend_counter(void) {
 
 #define HENGE_CONSOLE_RING_BYTES 65536U
 #define HENGE_ENGINE_RING_BYTES  65536U
+#define HENGE_CONSOLE_LOG_FILE_MAX_BYTES (4U * 1024U * 1024U)
 
 static pthread_mutex_t g_console_mutex = PTHREAD_MUTEX_INITIALIZER;
 static char g_console_ring[HENGE_CONSOLE_RING_BYTES];
@@ -496,6 +497,7 @@ static size_t g_engine_head = 0U;
 static size_t g_engine_len = 0U;
 static atomic_uint_fast64_t g_engine_total_bytes = 0ULL;
 static FILE *g_console_log_fp = NULL;
+static size_t g_console_log_bytes_written = 0U;
 static atomic_int g_console_stdout_pipe_read_fd = -1;
 static atomic_int g_console_stderr_pipe_read_fd = -1;
 static int g_console_orig_stderr_fd = -1;
@@ -622,8 +624,25 @@ static void console_ring_append_bytes_locked(const char *data, size_t len) {
     }
 
     if (g_console_log_fp != NULL) {
-        size_t written = fwrite(data, 1U, len, g_console_log_fp);
-        (void)written;
+        const char *log_src = data;
+        size_t log_len = len;
+        if (log_len > HENGE_CONSOLE_LOG_FILE_MAX_BYTES) {
+            log_src += (log_len - HENGE_CONSOLE_LOG_FILE_MAX_BYTES);
+            log_len = HENGE_CONSOLE_LOG_FILE_MAX_BYTES;
+        }
+        if (g_console_log_bytes_written + log_len > HENGE_CONSOLE_LOG_FILE_MAX_BYTES) {
+            int fd = fileno(g_console_log_fp);
+            if (fd >= 0) {
+                rewind(g_console_log_fp);
+                int rc = ftruncate(fd, 0);
+                (void)rc;
+            }
+            static const char kRotatedBanner[] = "[hengelinux-boot.log rotated at 4 MiB]\n";
+            (void)fwrite(kRotatedBanner, 1U, sizeof(kRotatedBanner) - 1U, g_console_log_fp);
+            g_console_log_bytes_written = sizeof(kRotatedBanner) - 1U;
+        }
+        size_t written = fwrite(log_src, 1U, log_len, g_console_log_fp);
+        g_console_log_bytes_written += written;
         fflush(g_console_log_fp);
     }
     atomic_fetch_add_explicit(&g_console_total_bytes, (uint64_t)len, memory_order_release);
@@ -801,7 +820,8 @@ static void *console_capture_reader_thread(void *opaque) {
 int hengelinux_start_console_capture(const char *log_file_path) {
     pthread_mutex_lock(&g_console_mutex);
     if (log_file_path != NULL && log_file_path[0] != '\0' && g_console_log_fp == NULL) {
-        g_console_log_fp = fopen(log_file_path, "ab");
+        g_console_log_fp = fopen(log_file_path, "wb");
+        g_console_log_bytes_written = 0U;
         if (g_console_log_fp != NULL) {
             setvbuf(g_console_log_fp, NULL, _IONBF, 0);
         }
@@ -959,6 +979,7 @@ void hengelinux_clear_console_log(void) {
             int rc = ftruncate(fd, 0);
             (void)rc;
         }
+        g_console_log_bytes_written = 0U;
     }
     /* Sentinel +1ULL bump wakes SwiftUI log observers polling total_bytes(). */
     atomic_fetch_add_explicit(&g_console_total_bytes, 1ULL, memory_order_release);

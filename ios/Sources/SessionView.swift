@@ -1611,6 +1611,7 @@ final class MetalDisplaySurfaceView: UIView, @MainActor UIEditMenuInteractionDel
         let indirectScroll = UIPanGestureRecognizer(target: self, action: #selector(handleIndirectScroll(_:)))
         indirectScroll.allowedScrollTypesMask = .all
         indirectScroll.allowedTouchTypes = []
+        indirectScroll.cancelsTouchesInView = false
         addGestureRecognizer(indirectScroll)
     }
 
@@ -2096,31 +2097,51 @@ final class MetalDisplaySurfaceView: UIView, @MainActor UIEditMenuInteractionDel
     }
 
     @objc private func handleIndirectScroll(_ gr: UIPanGestureRecognizer) {
-        guard !HardwareInputManager.shared.isCapturingDisplayMouse else { return }
+        if gr.state == .ended || gr.state == .cancelled || gr.state == .failed {
+            indirectScrollResidualX = 0.0
+            indirectScrollResidualY = 0.0
+            return
+        }
         if gr.state == .began {
             indirectScrollResidualX = 0.0
             indirectScrollResidualY = 0.0
         }
-        let (nx, ny) = normalizedPoint(gr.location(in: self))
+        guard gr.state == .began || gr.state == .changed else { return }
+
+        HardwareInputManager.shared.recordAbsolutePointerActivity()
         let tr = gr.translation(in: self)
-        let vx = Double(tr.x)
-        let vy = Double(tr.y)
         gr.setTranslation(.zero, in: self)
+        var vx = max(-200.0, min(200.0, Double(tr.x)))
+        var vy = max(-200.0, min(200.0, Double(tr.y)))
+        if abs(vx) < 0.05 && abs(vy) < 0.05 { return }
+
+        // Axis dominance filter: suppress accidental sideways wobble during vertical
+        // two-finger trackpad swipes (and vice versa) while preserving diagonal pans.
+        if abs(vy) > abs(vx) * 2.5 && abs(vx) < 4.0 {
+            vx = 0.0
+            indirectScrollResidualX = 0.0
+        } else if abs(vx) > abs(vy) * 2.5 && abs(vy) < 4.0 {
+            vy = 0.0
+            indirectScrollResidualY = 0.0
+        }
 
         if HengeVMBridge.shared.isGuestMultiTouchReady {
-            // UIKit translation: two fingers up -> vy < 0 -> Linux REL_WHEEL_HI_RES < 0 (scroll down / content moves up).
-            // Matches GCMouse -dy sign 1:1 so scroll direction never flips between channels.
-            indirectScrollResidualX += -vx * 1.4
-            indirectScrollResidualY += vy * 1.4
-            let hiX = Int32(max(-240, min(240, Int(indirectScrollResidualX.rounded(.towardZero)))))
-            let hiY = Int32(max(-240, min(240, Int(indirectScrollResidualY.rounded(.towardZero)))))
+            // UIKit translation already applies iPadOS Natural Scrolling:
+            //   two fingers up -> vy < 0 -> Linux REL_WHEEL_HI_RES < 0 (scroll down / content moves up)
+            //   two fingers left -> vx < 0 -> Linux REL_HWHEEL_HI_RES > 0 (scroll right / content moves left)
+            // Clamp residuals before truncation so fractional remainder stays in (-1, 1) with zero runaway.
+            indirectScrollResidualX = max(-240.0, min(240.0, indirectScrollResidualX + (-vx * 2.0)))
+            indirectScrollResidualY = max(-240.0, min(240.0, indirectScrollResidualY + (vy * 2.0)))
+            let hiX = Int32(indirectScrollResidualX.rounded(.towardZero))
+            let hiY = Int32(indirectScrollResidualY.rounded(.towardZero))
             if hiX != 0 { indirectScrollResidualX -= Double(hiX) }
             if hiY != 0 { indirectScrollResidualY -= Double(hiY) }
             if hiX != 0 || hiY != 0 {
                 HengeVMBridge.shared.sendHiResScroll(x: hiX, y: hiY)
             }
         } else {
-            indirectScrollResidualY += vy / 16.0
+            let (nx, ny) = normalizedPoint(gr.location(in: self))
+            indirectScrollResidualY = max(-5.0, min(5.0, indirectScrollResidualY + (vy / 16.0)))
             let whole = Int(indirectScrollResidualY.rounded(.towardZero))
             if whole != 0 {
                 indirectScrollResidualY -= Double(whole)
@@ -2129,10 +2150,6 @@ final class MetalDisplaySurfaceView: UIView, @MainActor UIEditMenuInteractionDel
                     HengeVMBridge.shared.sendPointerNormX(nx, normY: ny, buttons: 0, wheel: wheelStep)
                 }
             }
-        }
-        if gr.state == .ended || gr.state == .cancelled || gr.state == .failed {
-            indirectScrollResidualX = 0.0
-            indirectScrollResidualY = 0.0
         }
     }
 

@@ -30,8 +30,6 @@ final class HardwareInputManager: ObservableObject {
 
     private var pressedKeyUsages: Set<UInt8> = []
     private var hardwareButtonMask: UInt8 = 0
-    private var scrollResidualX: Double = 0.0
-    private var scrollResidualY: Double = 0.0
     private var lastAbsolutePointerTimestamp: CFTimeInterval = 0
     nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
 
@@ -164,19 +162,17 @@ final class HardwareInputManager: ObservableObject {
                     self?.handleMouseButton(mask: 4, pressed: pressed)
                 }
             }
-            mouseInput.scroll.valueChangedHandler = { [weak self] _, xValue, yValue in
-                MainActor.assumeIsolated {
-                    self?.handleScroll(deltaX: xValue, deltaY: yValue)
-                }
-            }
+            // Do NOT hook mouseInput.scroll on iPadOS: GCMouseInput.scroll fires
+            // corrupted horizontal runaway spikes and inverted initial-frame pulses
+            // on Apple Magic Keyboard trackpads. All trackpad & wheel scrolling is
+            // handled cleanly by UIKit UIPanGestureRecognizer (allowedScrollTypesMask = .all).
+            mouseInput.scroll.valueChangedHandler = nil
         }
     }
 
     func releaseAllHardwareInputs() {
         releaseHeldKeys()
         releaseHeldMouseButtons()
-        scrollResidualX = 0.0
-        scrollResidualY = 0.0
     }
 
     private func releaseHeldKeys() {
@@ -240,40 +236,5 @@ final class HardwareInputManager: ObservableObject {
         guard nextMask != hardwareButtonMask else { return }
         hardwareButtonMask = nextMask
         onHardwareMouseButtonsChanged?(nextMask)
-    }
-
-    private func handleScroll(deltaX: Float, deltaY: Float) {
-        guard isDisplaySessionActive else { return }
-        let dx = Double(deltaX)
-        let dy = Double(deltaY)
-        guard abs(dx) >= 0.02 || abs(dy) >= 0.02 else { return }
-        onActivity?()
-
-        // When our high-resolution Linux uinput scroll bridge is ready, forward
-        // exact float-accumulated 2D REL_WHEEL_HI_RES / REL_HWHEEL_HI_RES deltas
-        // with unified Apple Natural Scrolling sign (two fingers up -> negative Y
-        // -> content moves up; two fingers left -> positive X -> content moves left).
-        if HengeVMBridge.shared.isGuestMultiTouchReady {
-            scrollResidualX += -dx * 12.0
-            scrollResidualY += -dy * 12.0
-            let hiX = Int32(max(-240, min(240, Int(scrollResidualX.rounded(.towardZero)))))
-            let hiY = Int32(max(-240, min(240, Int(scrollResidualY.rounded(.towardZero)))))
-            if hiX != 0 { scrollResidualX -= Double(hiX) }
-            if hiY != 0 { scrollResidualY -= Double(hiY) }
-            if hiX != 0 || hiY != 0 {
-                HengeVMBridge.shared.sendHiResScroll(x: hiX, y: hiY)
-            }
-            return
-        }
-
-        scrollResidualY += -dy
-        let step = Int(scrollResidualY.rounded(.towardZero))
-        if step != 0 {
-            scrollResidualY -= Double(step)
-            let clamped = Int8(max(-5, min(5, step)))
-            if clamped != 0 {
-                onHardwareMouseWheel?(clamped)
-            }
-        }
     }
 }
