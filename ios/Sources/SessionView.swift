@@ -1875,9 +1875,25 @@ final class MetalDisplaySurfaceView: UIView, @MainActor UIEditMenuInteractionDel
         }
     }
 
+    private func syncIndirectPointerTouches(_ touches: Set<UITouch>) -> Bool {
+        guard HardwareInputManager.shared.isCapturingDisplayMouse else { return false }
+        var handled = false
+        for touch in touches where touch.type == .indirectPointer {
+            handled = true
+            HardwareInputManager.shared.recordAbsolutePointerActivity()
+            let (nx, ny) = normalizedPoint(touch.location(in: self))
+            let buttons = HardwareInputManager.shared.currentHardwareButtonMask
+            HengeVMBridge.shared.sendPointerNormX(nx, normY: ny, buttons: buttons, wheel: 0)
+        }
+        return handled
+    }
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        let handledIndirect = syncIndirectPointerTouches(touches)
         guard HengeVMBridge.shared.isGuestMultiTouchReady else {
-            super.touchesBegan(touches, with: event)
+            if !handledIndirect {
+                super.touchesBegan(touches, with: event)
+            }
             return
         }
         var parts: [String] = []
@@ -1905,19 +1921,24 @@ final class MetalDisplaySurfaceView: UIView, @MainActor UIEditMenuInteractionDel
                 lastMultiTouchMoveTimestamp = CACurrentMediaTime()
                 HengeVMBridge.shared.sendMultiTouchFrame(parts.joined(separator: " "))
             }
-        } else {
+        } else if !handledIndirect {
             super.touchesBegan(touches, with: event)
         }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        let handledIndirect = syncIndirectPointerTouches(touches)
         guard HengeVMBridge.shared.isGuestMultiTouchReady else {
-            super.touchesMoved(touches, with: event)
+            if !handledIndirect {
+                super.touchesMoved(touches, with: event)
+            }
             return
         }
         let directTouches = touches.filter { $0.type == .direct || $0.type == .pencil }
         guard !directTouches.isEmpty else {
-            super.touchesMoved(touches, with: event)
+            if !handledIndirect {
+                super.touchesMoved(touches, with: event)
+            }
             return
         }
         let now = CACurrentMediaTime()
@@ -1937,8 +1958,11 @@ final class MetalDisplaySurfaceView: UIView, @MainActor UIEditMenuInteractionDel
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        let handledIndirect = syncIndirectPointerTouches(touches)
         guard HengeVMBridge.shared.isGuestMultiTouchReady || !activeMultiTouches.isEmpty else {
-            super.touchesEnded(touches, with: event)
+            if !handledIndirect {
+                super.touchesEnded(touches, with: event)
+            }
             return
         }
         var parts: [String] = []
@@ -1953,7 +1977,7 @@ final class MetalDisplaySurfaceView: UIView, @MainActor UIEditMenuInteractionDel
             if !parts.isEmpty && HengeVMBridge.shared.isGuestMultiTouchReady {
                 HengeVMBridge.shared.sendMultiTouchFrame(parts.joined(separator: " "))
             }
-        } else {
+        } else if !handledIndirect {
             super.touchesEnded(touches, with: event)
         }
     }
@@ -2010,10 +2034,13 @@ final class MetalDisplaySurfaceView: UIView, @MainActor UIEditMenuInteractionDel
     }
 
     @objc private func handleCanvasHover(_ gr: UIHoverGestureRecognizer) {
-        guard !HardwareInputManager.shared.isCapturingDisplayMouse else { return }
         guard gr.state == .began || gr.state == .changed else { return }
+        HardwareInputManager.shared.recordAbsolutePointerActivity()
         let (nx, ny) = normalizedPoint(gr.location(in: self))
-        HengeVMBridge.shared.sendPointerNormX(nx, normY: ny, buttons: 0, wheel: 0)
+        let buttons = HardwareInputManager.shared.isCapturingDisplayMouse
+            ? HardwareInputManager.shared.currentHardwareButtonMask
+            : 0
+        HengeVMBridge.shared.sendPointerNormX(nx, normY: ny, buttons: buttons, wheel: 0)
     }
 
     @objc private func handleIndirectScroll(_ gr: UIPanGestureRecognizer) {

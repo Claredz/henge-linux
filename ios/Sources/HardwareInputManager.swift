@@ -31,7 +31,20 @@ final class HardwareInputManager: ObservableObject {
     private var pressedKeyUsages: Set<UInt8> = []
     private var hardwareButtonMask: UInt8 = 0
     private var scrollResidualY: Double = 0.0
+    private var lastAbsolutePointerTimestamp: CFTimeInterval = 0
     nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
+
+    /// Current physical mouse/trackpad button bitmask (bit0=L, bit1=R, bit2=M).
+    var currentHardwareButtonMask: UInt8 {
+        hardwareButtonMask
+    }
+
+    /// Marks that UIKit hover / indirect-pointer events are supplying exact 1:1
+    /// absolute iPadOS cursor coordinates on the Metal canvas so relative GCMouse
+    /// deltas do not diverge from the visible iPadOS pointer.
+    func recordAbsolutePointerActivity() {
+        lastAbsolutePointerTimestamp = CACurrentMediaTime()
+    }
 
     /// Returns true when `GCKeyboard` is actively capturing Display keystrokes,
     /// allowing `MetalDisplaySurfaceView` to suppress duplicate UIKit `pressesBegan`.
@@ -200,6 +213,13 @@ final class HardwareInputManager: ObservableObject {
         guard isDisplaySessionActive else { return }
         if deltaX == 0 && deltaY == 0 { return }
         onActivity?()
+        // When UIKit hover / indirect pointer is actively reporting exact 1:1
+        // absolute iPadOS cursor coordinates on the canvas, suppress GCMouse
+        // relative delta integration so the guest cursor stays pixel-locked to
+        // the iPadOS pointer without acceleration drift.
+        if (CACurrentMediaTime() - lastAbsolutePointerTimestamp) < 0.35 {
+            return
+        }
         var fbW: UInt32 = 0
         var fbH: UInt32 = 0
         hengelinux_get_presented_fb_size(&fbW, &fbH)
