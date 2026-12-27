@@ -3783,6 +3783,17 @@ void hv_pl011_detach(HvPl011 *u) {
     machine_h = upstream / "core/machine.h"
     patch_file(
         machine_h,
+        "/* Unlocked 8 vCPUs on iPadOS/iOS for M-series devices */",
+        """#if TARGET_OS_IPHONE
+#define HV_MAX_CPUS 4
+#else
+#define HV_MAX_CPUS 8
+#endif""",
+        """/* Unlocked 8 vCPUs on iPadOS/iOS for M-series devices */
+#define HV_MAX_CPUS 8""",
+    )
+    patch_file(
+        machine_h,
         '#include "henge_virtio_gpu.h"',
         '#include "cpu.h"\n#include "jit_region.h"',
         '#include "cpu.h"\n#include "jit_region.h"\n#include "henge_virtio_gpu.h"',

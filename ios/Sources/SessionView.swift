@@ -54,6 +54,8 @@ struct SessionView: View {
     @State private var isScreenSaverActive: Bool = false
     @State private var savedScreenBrightness: CGFloat?
     @State private var lastUserActivityAt: Date = Date()
+    @State private var showExitFullscreenPill: Bool = false
+    @State private var exitFullscreenHideTask: Task<Void, Never>? = nil
 
     private let idleCheckTimer = Timer.publish(every: 5.0, on: .main, in: .common).autoconnect()
 
@@ -174,34 +176,73 @@ struct SessionView: View {
                     }
                     .overlay(alignment: .top) {
                         if immersiveActive {
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.18)) {
-                                    isImmersiveFullscreen = false
-                                }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "chevron.down")
-                                        .font(.system(size: 10, weight: .semibold))
-                                    Text("退出全屏")
-                                        .font(.system(size: 11, weight: .medium))
-                                }
-                                .foregroundStyle(Color.white.opacity(0.92))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 4)
-                                .background(
-                                    ZStack {
-                                        Capsule().fill(.ultraThinMaterial)
-                                        Capsule().fill(Color(white: 0.12).opacity(0.62))
+                            Group {
+                                if showExitFullscreenPill {
+                                    Button {
+                                        exitImmersiveFullscreen()
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "chevron.down")
+                                                .font(.system(size: 10, weight: .semibold))
+                                            Text("退出全屏")
+                                                .font(.system(size: 11, weight: .medium))
+                                        }
+                                        .foregroundStyle(Color.white.opacity(0.92))
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 4)
+                                        .background(
+                                            ZStack {
+                                                Capsule().fill(.ultraThinMaterial)
+                                                Capsule().fill(Color(white: 0.12).opacity(0.72))
+                                            }
+                                        )
+                                        .overlay(
+                                            Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8)
+                                        )
+                                        .shadow(color: .black.opacity(0.32), radius: 6, y: 2)
                                     }
-                                )
-                                .overlay(
-                                    Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8)
-                                )
-                                .shadow(color: .black.opacity(0.28), radius: 6, y: 2)
+                                    .buttonStyle(.plain)
+                                    .padding(.top, 5)
+                                    .onHover { hovering in
+                                        if hovering {
+                                            exitFullscreenHideTask?.cancel()
+                                        } else {
+                                            scheduleHideExitFullscreenPill()
+                                        }
+                                    }
+                                    .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .top)))
+                                } else {
+                                    // Ultra-subtle Apple-style top grabber: virtually invisible during video/work.
+                                    // Hover or tap to expand, or drag down to exit fullscreen immediately.
+                                    VStack(spacing: 0) {
+                                        Capsule()
+                                            .fill(Color.white.opacity(0.20))
+                                            .frame(width: 36, height: 3.5)
+                                            .shadow(color: .black.opacity(0.35), radius: 1.5, y: 0.5)
+                                            .padding(.top, 4)
+                                        Spacer(minLength: 0)
+                                    }
+                                    .frame(width: 96, height: 20, alignment: .top)
+                                    .contentShape(Rectangle())
+                                    .onHover { hovering in
+                                        if hovering {
+                                            revealExitFullscreenPill()
+                                        }
+                                    }
+                                    .onTapGesture {
+                                        revealExitFullscreenPill()
+                                    }
+                                    .highPriorityGesture(
+                                        DragGesture(minimumDistance: 16)
+                                            .onEnded { value in
+                                                if value.translation.height > 16 {
+                                                    exitImmersiveFullscreen()
+                                                }
+                                            }
+                                    )
+                                    .transition(.opacity)
+                                }
                             }
-                            .buttonStyle(.plain)
-                            .opacity(0.76)
-                            .padding(.top, 5)
                             .accessibilityLabel("Exit Fullscreen")
                         }
                     }
@@ -338,6 +379,9 @@ struct SessionView: View {
             hardwareInput.onHardwareKeyTyped = nil
             hardwareInput.onToggleImmersiveFullscreen = nil
             hardwareInput.onCancelScrollInertia = nil
+            exitFullscreenHideTask?.cancel()
+            exitFullscreenHideTask = nil
+            showExitFullscreenPill = false
             if isScreenSaverActive {
                 deactivateScreenSaver()
             }
@@ -398,9 +442,39 @@ struct SessionView: View {
             releaseActiveModifiers()
         }
         hardwareInput.onToggleImmersiveFullscreen = {
+            exitFullscreenHideTask?.cancel()
+            exitFullscreenHideTask = nil
+            showExitFullscreenPill = false
             withAnimation(.easeInOut(duration: 0.18)) {
                 isImmersiveFullscreen.toggle()
             }
+        }
+    }
+
+    private func revealExitFullscreenPill() {
+        withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
+            showExitFullscreenPill = true
+        }
+        scheduleHideExitFullscreenPill()
+    }
+
+    private func scheduleHideExitFullscreenPill() {
+        exitFullscreenHideTask?.cancel()
+        exitFullscreenHideTask = Task {
+            try? await Task.sleep(nanoseconds: 2_800_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.22)) {
+                showExitFullscreenPill = false
+            }
+        }
+    }
+
+    private func exitImmersiveFullscreen() {
+        exitFullscreenHideTask?.cancel()
+        exitFullscreenHideTask = nil
+        showExitFullscreenPill = false
+        withAnimation(.easeInOut(duration: 0.18)) {
+            isImmersiveFullscreen = false
         }
     }
 
