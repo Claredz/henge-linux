@@ -34,6 +34,7 @@ struct SessionView: View {
 
     @AppStorage("oledScreenSaverAutoDimSeconds") private var autoDimSeconds: Int = 0
     @AppStorage("showPerformanceHUD") private var showPerformanceHUD: Bool = false
+    @AppStorage("hengeImmersiveFullscreen") private var isImmersiveFullscreen: Bool = false
     @State private var activeTab: SessionTab = .display
     @State private var showModifierBar: Bool = true
     @State private var showExternalMousepad: Bool = true
@@ -61,8 +62,9 @@ struct SessionView: View {
             let totalW = max(rootGeo.size.width, 1)
             let totalH = max(rootGeo.size.height, 1)
             let isLandscape = totalW > totalH
+            let immersiveActive = isImmersiveFullscreen && activeTab == .display && !isScreenSaverActive
             let effectiveKeyboardHeight = min(keyboardHeight, max(0, totalH - (isLandscape ? 110 : 140)))
-            let topBarEstHeight: CGFloat = isLandscape ? 34 : 44
+            let topBarEstHeight: CGFloat = immersiveActive ? 0 : (isLandscape ? 34 : 44)
             let contentAvailHeight = max(0, totalH - effectiveKeyboardHeight - topBarEstHeight)
             let sideBySide = isLandscape && isClamshellPosture && !externalDisplay.isRenderingOnExternalDisplay
             let deckLayout = sideBySide
@@ -71,8 +73,10 @@ struct SessionView: View {
 
             ZStack {
                 VStack(spacing: 0) {
-                    topStatusBar(isLandscape: isLandscape)
-                        .layoutPriority(2)
+                    if !immersiveActive {
+                        topStatusBar(isLandscape: isLandscape)
+                            .layoutPriority(2)
+                    }
 
                     if let bootWarning {
                         Text(bootWarning)
@@ -94,7 +98,7 @@ struct SessionView: View {
                                         isActiveDisplayTab: activeTab == .display && !showDebugConsole,
                                         suppressSoftwareKeyboard: !focusSoftwareKeyboard || activeTab != .display || isScreenSaverActive,
                                         allowGuestResize: !isSoftwareKeyboardVisible && !isClamshellPosture && activeTab == .display && !externalDisplay.isRenderingOnExternalDisplay,
-                                        layoutTrigger: "\(posture)-\(showModifierBar)-\(activeTab == .display)-\(externalDisplay.isRenderingOnExternalDisplay)-\(isLandscape)-\(Int(effectiveKeyboardHeight))",
+                                        layoutTrigger: "\(posture)-\(showModifierBar)-\(immersiveActive)-\(activeTab == .display)-\(externalDisplay.isRenderingOnExternalDisplay)-\(isLandscape)-\(Int(effectiveKeyboardHeight))",
                                         pendingPasteID: pendingPaste?.id,
                                         pendingPasteText: pendingPaste?.text,
                                         onPasteConsumed: {
@@ -128,14 +132,14 @@ struct SessionView: View {
                                             height: sideBySide ? nil : min(clamshellDeckHeight(forContainerHeight: totalH), max(88, contentAvailHeight * 0.56))
                                         )
                                         .frame(maxHeight: sideBySide ? .infinity : nil)
-                                    } else if showModifierBar && !sideBySide {
+                                    } else if showModifierBar && !sideBySide && !immersiveActive {
                                         compactModifierStrip(compact: isLandscape || isSoftwareKeyboardVisible)
                                     }
                                 }
                             }
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                            if sideBySide && showModifierBar {
+                            if sideBySide && showModifierBar && !immersiveActive {
                                 compactModifierStrip(compact: true)
                             }
                         }
@@ -160,13 +164,31 @@ struct SessionView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipped()
                     .overlay(alignment: .topTrailing) {
-                        if showPerformanceHUD && activeTab == .display && !isScreenSaverActive {
-                            LivePerformanceHUDPill {
-                                activateScreenSaver()
+                        HStack(spacing: 6) {
+                            if showPerformanceHUD && activeTab == .display && !isScreenSaverActive {
+                                LivePerformanceHUDPill {
+                                    activateScreenSaver()
+                                }
                             }
-                            .padding(.top, 8)
-                            .padding(.trailing, 8)
+                            if immersiveActive {
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.18)) {
+                                        isImmersiveFullscreen = false
+                                    }
+                                } label: {
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(.white.opacity(0.8))
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(.ultraThinMaterial.opacity(0.45), in: Capsule())
+                                }
+                                .opacity(0.32)
+                                .accessibilityLabel("Exit Fullscreen")
+                            }
                         }
+                        .padding(.top, 6)
+                        .padding(.trailing, 8)
                     }
                 }
                 .padding(.bottom, effectiveKeyboardHeight)
@@ -199,8 +221,10 @@ struct SessionView: View {
             }
         }
         .ignoresSafeArea(.keyboard, edges: .bottom)
+        .ignoresSafeArea(.container, edges: (isImmersiveFullscreen && activeTab == .display && !isScreenSaverActive) ? [.top, .bottom] : [])
         .background(Color.black.ignoresSafeArea())
-        .statusBarHidden(isScreenSaverActive)
+        .statusBarHidden(isScreenSaverActive || (isImmersiveFullscreen && activeTab == .display))
+        .persistentSystemOverlays((isImmersiveFullscreen && activeTab == .display) ? .hidden : .automatic)
         .sheet(isPresented: $showDebugConsole) {
             DebugConsoleSheetView()
         }
@@ -278,9 +302,19 @@ struct SessionView: View {
         .onAppear {
             configureHardwareInputCallbacks()
             hardwareInput.refreshConnectedDevices()
+            if hardwareInput.isHardwareKeyboardConnected {
+                showModifierBar = false
+            }
+            UIApplication.shared.isIdleTimerDisabled = true
             syncHardwareInputSessionState()
         }
+        .onChange(of: hardwareInput.isHardwareKeyboardConnected) { _, connected in
+            if connected {
+                showModifierBar = false
+            }
+        }
         .onDisappear {
+            UIApplication.shared.isIdleTimerDisabled = false
             hardwareInput.isDisplaySessionActive = false
             hardwareInput.onActivity = nil
             hardwareInput.onRelativePointerMove = nil
@@ -360,6 +394,7 @@ struct SessionView: View {
             screen.brightness = 0.01
         }
         externalDisplay.setLocalScreenSaverActive(true)
+        UIApplication.shared.isIdleTimerDisabled = false
         withAnimation(.easeInOut(duration: 0.2)) {
             isScreenSaverActive = true
         }
@@ -367,6 +402,7 @@ struct SessionView: View {
 
     private func deactivateScreenSaver() {
         lastUserActivityAt = Date()
+        UIApplication.shared.isIdleTimerDisabled = true
         externalDisplay.setLocalScreenSaverActive(false)
         if let previous = savedScreenBrightness,
            let screen = ExternalDisplayManager.mainApplicationScreen() {
@@ -517,6 +553,21 @@ struct SessionView: View {
                     focusSoftwareKeyboard.toggle()
                 } else {
                     focusTerminalKeyboard.toggle()
+                }
+            }
+
+            if activeTab == .display {
+                topBarIconButton(
+                    systemName: isImmersiveFullscreen
+                        ? "arrow.down.right.and.arrow.up.left"
+                        : "arrow.up.left.and.arrow.down.right",
+                    isActive: isImmersiveFullscreen,
+                    tint: .teal,
+                    accessibilityLabel: isImmersiveFullscreen ? "Exit Fullscreen" : "Immersive Fullscreen"
+                ) {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        isImmersiveFullscreen.toggle()
+                    }
                 }
             }
 
@@ -1410,6 +1461,7 @@ final class MetalDisplaySurfaceView: UIView, @MainActor UIEditMenuInteractionDel
     private var activeMultiTouches: [ObjectIdentifier: ActiveTouchSlot] = [:]
     private var nextMultiTouchTrackingId: Int32 = 1
     private var lastMultiTouchMoveTimestamp: CFTimeInterval = 0
+    private var indirectScrollResidualX: Double = 0.0
     private var indirectScrollResidualY: Double = 0.0
 
     override class var layerClass: AnyClass {
@@ -2046,21 +2098,40 @@ final class MetalDisplaySurfaceView: UIView, @MainActor UIEditMenuInteractionDel
     @objc private func handleIndirectScroll(_ gr: UIPanGestureRecognizer) {
         guard !HardwareInputManager.shared.isCapturingDisplayMouse else { return }
         if gr.state == .began {
+            indirectScrollResidualX = 0.0
             indirectScrollResidualY = 0.0
         }
         let (nx, ny) = normalizedPoint(gr.location(in: self))
-        let vy = Double(gr.translation(in: self).y)
+        let tr = gr.translation(in: self)
+        let vx = Double(tr.x)
+        let vy = Double(tr.y)
         gr.setTranslation(.zero, in: self)
-        indirectScrollResidualY += vy / 16.0
-        let whole = Int(indirectScrollResidualY.rounded(.towardZero))
-        if whole != 0 {
-            indirectScrollResidualY -= Double(whole)
-            let wheelStep = Int8(max(-5, min(5, whole)))
-            if wheelStep != 0 {
-                HengeVMBridge.shared.sendPointerNormX(nx, normY: ny, buttons: 0, wheel: wheelStep)
+
+        if HengeVMBridge.shared.isGuestMultiTouchReady {
+            // UIKit translation: two fingers up -> vy < 0 -> Linux REL_WHEEL_HI_RES < 0 (scroll down / content moves up).
+            // Matches GCMouse -dy sign 1:1 so scroll direction never flips between channels.
+            indirectScrollResidualX += -vx * 1.4
+            indirectScrollResidualY += vy * 1.4
+            let hiX = Int32(max(-240, min(240, Int(indirectScrollResidualX.rounded(.towardZero)))))
+            let hiY = Int32(max(-240, min(240, Int(indirectScrollResidualY.rounded(.towardZero)))))
+            if hiX != 0 { indirectScrollResidualX -= Double(hiX) }
+            if hiY != 0 { indirectScrollResidualY -= Double(hiY) }
+            if hiX != 0 || hiY != 0 {
+                HengeVMBridge.shared.sendHiResScroll(x: hiX, y: hiY)
+            }
+        } else {
+            indirectScrollResidualY += vy / 16.0
+            let whole = Int(indirectScrollResidualY.rounded(.towardZero))
+            if whole != 0 {
+                indirectScrollResidualY -= Double(whole)
+                let wheelStep = Int8(max(-5, min(5, whole)))
+                if wheelStep != 0 {
+                    HengeVMBridge.shared.sendPointerNormX(nx, normY: ny, buttons: 0, wheel: wheelStep)
+                }
             }
         }
         if gr.state == .ended || gr.state == .cancelled || gr.state == .failed {
+            indirectScrollResidualX = 0.0
             indirectScrollResidualY = 0.0
         }
     }

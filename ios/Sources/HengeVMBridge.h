@@ -139,6 +139,10 @@ NS_SWIFT_UI_ACTOR
 /// to `henge-guest-agent` / `henge-dual-console` when `isGuestMultiTouchReady` is YES.
 - (void)sendMultiTouchFrame:(NSString *)payload NS_SWIFT_NAME(sendMultiTouchFrame(_:));
 
+/// Forward high-resolution 2D trackpad scroll deltas (120 units = 1 legacy detent)
+/// to `henge-guest-agent` (`REL_HWHEEL_HI_RES` / `REL_WHEEL_HI_RES`).
+- (void)sendHiResScrollX:(int32_t)hiResX y:(int32_t)hiResY NS_SWIFT_NAME(sendHiResScroll(x:y:));
+
 /// Poll `http://10.0.2.4/.henge/open-url` and `/.henge/oauth-done` bridge events.
 - (nullable NSString *)takePendingOpenURL;
 - (BOOL)takePendingOAuthDone;

@@ -1539,6 +1539,28 @@ static void henge_forward_hid_to_pl011_osc_tty1(HvPl011 *uart, uint8_t usage, ui
 #endif
 }
 
+- (void)sendHiResScrollX:(int32_t)hiResX y:(int32_t)hiResY {
+#if HENGE_HAS_UPSTREAM_ENGINE
+    if (!_running || (hiResX == 0 && hiResY == 0)) {
+        return;
+    }
+    HvWinVirt *board = hv_winvm_board();
+    if (board == nullptr || board->uart == nullptr || !hengelinux_is_guest_mt_bridge_ready()) {
+        return;
+    }
+    char osc[64];
+    int n = std::snprintf(osc, sizeof(osc), "\x1b]9999;S %d %d\x07", (int)hiResX, (int)hiResY);
+    if (n > 0 && n < static_cast<int>(sizeof(osc))) {
+        for (int i = 0; i < n; ++i) {
+            hv_pl011_receive(board->uart, static_cast<uint8_t>(osc[i]));
+        }
+    }
+#else
+    (void)hiResX;
+    (void)hiResY;
+#endif
+}
+
 - (nullable NSString *)takePendingOpenURL {
 #if HENGE_HAS_UPSTREAM_ENGINE
     if (!_running) {

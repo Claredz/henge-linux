@@ -335,6 +335,15 @@ static int create_uinput_tablet(void) {
     (void)ioctl(fd, UI_SET_KEYBIT, BTN_RIGHT);
     (void)ioctl(fd, UI_SET_KEYBIT, BTN_MIDDLE);
     (void)ioctl(fd, UI_SET_RELBIT, REL_WHEEL);
+#ifndef REL_WHEEL_HI_RES
+#define REL_WHEEL_HI_RES 0x0b
+#endif
+#ifndef REL_HWHEEL_HI_RES
+#define REL_HWHEEL_HI_RES 0x0c
+#endif
+    (void)ioctl(fd, UI_SET_RELBIT, REL_WHEEL_HI_RES);
+    (void)ioctl(fd, UI_SET_RELBIT, REL_HWHEEL);
+    (void)ioctl(fd, UI_SET_RELBIT, REL_HWHEEL_HI_RES);
     (void)ioctl(fd, UI_SET_ABSBIT, ABS_X);
     (void)ioctl(fd, UI_SET_ABSBIT, ABS_Y);
     (void)ioctl(fd, UI_SET_PROPBIT, INPUT_PROP_DIRECT);
@@ -451,6 +460,8 @@ typedef struct {
     int mt_slot_x[HENGE_MT_MAX_SLOTS];
     int mt_slot_y[HENGE_MT_MAX_SLOTS];
     int mt_active_count;
+    int scroll_accum_x;
+    int scroll_accum_y;
 } UinputState;
 
 static void init_uinput_state(UinputState *u) {
@@ -658,6 +669,31 @@ static void handle_hid_frame(UinputState *u, int master_fd, const char *body, bo
                 emit_ev(u->ptr_fd, EV_REL, REL_WHEEL, wheel);
             }
             emit_ev(u->ptr_fd, EV_SYN, SYN_REPORT, 0);
+        }
+    } else if (body[0] == 'S' && body[1] == ' ') {
+        int hi_x = 0, hi_y = 0;
+        if (sscanf(body + 2, "%d %d", &hi_x, &hi_y) == 2 && u->ptr_fd >= 0) {
+            if (hi_y != 0) {
+                emit_ev(u->ptr_fd, EV_REL, REL_WHEEL_HI_RES, hi_y);
+                u->scroll_accum_y += hi_y;
+                int cy = u->scroll_accum_y / 120;
+                if (cy != 0) {
+                    u->scroll_accum_y -= cy * 120;
+                    emit_ev(u->ptr_fd, EV_REL, REL_WHEEL, cy);
+                }
+            }
+            if (hi_x != 0) {
+                emit_ev(u->ptr_fd, EV_REL, REL_HWHEEL_HI_RES, hi_x);
+                u->scroll_accum_x += hi_x;
+                int cx = u->scroll_accum_x / 120;
+                if (cx != 0) {
+                    u->scroll_accum_x -= cx * 120;
+                    emit_ev(u->ptr_fd, EV_REL, REL_HWHEEL, cx);
+                }
+            }
+            if (hi_x != 0 || hi_y != 0) {
+                emit_ev(u->ptr_fd, EV_SYN, SYN_REPORT, 0);
+            }
         }
     } else if (body[0] == 'K' && body[1] == ' ') {
         unsigned int usage = 0U;
